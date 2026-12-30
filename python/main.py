@@ -24,6 +24,9 @@ MAX_ORDERS = 10
 MAX_LEGS = 6
 BUDGET = 30_000
 CHART = 'https://query1.finance.yahoo.com/v8/finance/chart/SPY?range=1mo&interval=1d'
+CBOE_QUOTE = 'https://cdn.cboe.com/api/global/delayed_quotes/quotes/SPY.json'
+NASDAQ_HISTORY = 'https://api.nasdaq.com/api/quote/SPY/historical?assetclass=etf&limit=5'
+BROWSER_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
 
 
 def now():
@@ -38,13 +41,15 @@ def log(message):
     print(f'[{now().isoformat(timespec="seconds")}] {message}', flush=True)
 
 
-def http_json(request, state, timeout):
+def http_json(request, state, timeout, pause_on_429=True):
     try:
         with urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except HTTPError as error:
         log(f'HTTP {error.code} {request.selector.split("?")[0]}')
-        if error.code == 429:
+        # Only the trading API may pause trading. Rate-limited public market data
+        # must fall through to the next source or cache.
+        if error.code == 429 and pause_on_429:
             state['backoff_level'] = min(3, state['backoff_level'] + 1)
             minutes = (5, 15, 45)[state['backoff_level'] - 1]
             state['backoff_until'] = time.time() + minutes * 60
@@ -76,11 +81,52 @@ def read_cache(path):
         return {}
 
 
+def _spot_from(value, keys):
+    if isinstance(value, dict):
+        for key in keys:
+            if key not in value:
+                continue
+            try:
+                spot = float(str(value[key]).replace(',', '').replace('$', ''))
+            except ValueError:
+                continue
+            if 100 <= spot <= 2000:
+                return spot
+        value = value.values()
+    elif not isinstance(value, list):
+        return None
+    for item in value:
+        spot = _spot_from(item, keys)
+        if spot is not None:
+            return spot
+    return None
+
+
+def fallback_spot(state):
+    sources = (
+        ('Cboe', CBOE_QUOTE, 'https://www.cboe.com/',
+         ('current_price', 'last_trade_price', 'close', 'prev_day_close')),
+        ('Nasdaq', NASDAQ_HISTORY, 'https://www.nasdaq.com/', ('close',)),
+    )
+    for name, url, referer, keys in sources:
+        try:
+            request = Request(url, headers={'User-Agent': BROWSER_UA, 'Accept': 'application/json',
+                                            'Referer': referer})
+            spot = _spot_from(http_json(request, state, 15, pause_on_429=False), keys)
+            if spot is not None:
+                log(f'Yahoo unavailable; using {name} delayed SPY spot {spot:.2f}')
+                return spot
+        except Exception as error:
+            log(f'{name} spot failed ({type(error).__name__})')
+    return None
+
+
 def market(state):
     cache = read_cache(MARKET_CACHE)
     try:
         spot, volatility = float(cache['spot']), float(cache['volatility'])
-        valid = (100 <= spot <= 2000 and math.isfinite(volatility) and volatility >= 0.15
+        valid = (100 <= spot <= 2000 and not isinstance(cache['volatility'], bool)
+                 and math.isfinite(volatility) and volatility >= 0.15
                  and math.isfinite(cache['timestamp']))
     except (KeyError, TypeError, ValueError, OverflowError):
         valid = False
@@ -89,8 +135,8 @@ def market(state):
     if cache and not valid:
         log('Invalid spot/volatility cache; refetching')
     try:
-        request = Request(CHART, headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'})
-        result = http_json(request, state, 15)['chart']['result'][0]
+        request = Request(CHART, headers={'User-Agent': BROWSER_UA})
+        result = http_json(request, state, 15, pause_on_429=False)['chart']['result'][0]
         spot = float(result['meta']['regularMarketPrice'])
         if not 100 <= spot <= 2000:
             raise ValueError('Invalid SPY spot')
@@ -101,10 +147,14 @@ def market(state):
         if not math.isfinite(volatility):
             raise ValueError('Invalid SPY volatility')
     except Exception as error:
-        if not valid:
-            raise
-        log(f'Yahoo failed ({type(error).__name__}); using cached spot/volatility')
-        return float(cache['spot']), float(cache['volatility'])
+        log(f'Yahoo failed ({type(error).__name__}); trying fallback spot sources')
+        spot = fallback_spot(state)
+        if spot is None:
+            if not valid:
+                raise
+            log('All spot sources failed; using cached spot/volatility')
+            return float(cache['spot']), float(cache['volatility'])
+        volatility = float(cache['volatility']) if valid else 0.18
     save_json(MARKET_CACHE, {'timestamp': time.time(), 'spot': spot, 'volatility': volatility})
     return spot, volatility
 
